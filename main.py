@@ -1,176 +1,234 @@
 import os
 import json
+import asyncio
+import mimetypes
+from pathlib import Path
+from typing import Dict, Any
+
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, JSONResponse
 from pyrogram import Client, filters
+from pyrogram.types import Message
 
-API_ID = int(os.environ.get("API_ID"))
-API_HASH = os.environ.get("API_HASH")
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-ALLOWED_CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0"))
+# Environment Variables (Render Dashboard -> Environment)
+API_ID = int(os.environ.get("API_ID", "0"))
+API_HASH = os.environ.get("API_HASH", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+SESSION_STRING = os.environ.get("SESSION_STRING", "")
+DEFAULT_CHANNEL = int(os.environ.get("CHANNEL_ID", "-1005808978856"))
 
-DB_FILE = "media_library.json"
+DB_FILE = Path("media_library.json")
+VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".ts", ".3gp")
+AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".opus", ".wma")
 
-app = FastAPI()
+app = FastAPI(title="Personal Player Stream API")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
 
-bot = Client(
-    "personal_player_bot",
-    api_id=API_ID,
-    api_hash=API_HASH,
-    bot_token=BOT_TOKEN,
-    in_memory=True,
-    workers=8
-)
+# Initialize Pyrogram Client (Supports both Bot Token or User Session String)
+if SESSION_STRING:
+    tg = Client("personal_player_session", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING)
+else:
+    tg = Client("personal_player_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+
+library_store: Dict[str, Dict[str, Any]] = {}
+
 
 def load_db():
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return []
+    global library_store
+    if DB_FILE.exists():
+        try:
+            library_store = json.loads(DB_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            library_store = {}
 
-def save_db(data):
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
 
-def extract_media_info(message):
-    media = message.audio or message.video or message.document
-    if not media:
+def save_db():
+    try:
+        DB_FILE.write_text(json.dumps(library_store, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def parse_media_message(msg: Message) -> Dict[str, Any] | None:
+    if not msg or not msg.chat:
         return None
 
-    mime = getattr(media, "mime_type", "") or ""
-    file_name = getattr(media, "file_name", "") or ""
-    valid_ext = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".mp3", ".flac", ".m4a", ".wav")
+    media_type = None
+    title = None
+    artist = ""
+    file_name = ""
+    size = 0
+    mime_type = ""
 
-    if not (mime.startswith("audio/") or mime.startswith("video/") or file_name.lower().endswith(valid_ext)):
+    if msg.video:
+        media_type = "video"
+        file_name = msg.video.file_name or ""
+        title = (msg.caption or file_name or f"Video_{msg.id}").splitlines()[0].strip()
+        size = msg.video.file_size or 0
+        mime_type = msg.video.mime_type or "video/mp4"
+
+    elif msg.audio:
+        media_type = "audio"
+        file_name = msg.audio.file_name or ""
+        title = msg.audio.title or (msg.caption or file_name or f"Audio_{msg.id}").splitlines()[0].strip()
+        artist = msg.audio.performer or ""
+        size = msg.audio.file_size or 0
+        mime_type = msg.audio.mime_type or "audio/mpeg"
+
+    elif msg.document:
+        doc = msg.document
+        file_name = doc.file_name or ""
+        lower_name = file_name.lower()
+        doc_mime = (doc.mime_type or "").lower()
+
+        if lower_name.endswith(VIDEO_EXTS) or doc_mime.startswith("video/"):
+            media_type = "video"
+            title = (msg.caption or file_name or f"Video_{msg.id}").splitlines()[0].strip()
+            size = doc.file_size or 0
+            mime_type = "video/x-matroska" if lower_name.endswith(".mkv") else (doc.mime_type or "video/mp4")
+        elif lower_name.endswith(AUDIO_EXTS) or doc_mime.startswith("audio/"):
+            media_type = "audio"
+            title = (msg.caption or file_name or f"Audio_{msg.id}").splitlines()[0].strip()
+            size = doc.file_size or 0
+            mime_type = doc.mime_type or "audio/mpeg"
+
+    if not media_type:
         return None
 
-    is_video = mime.startswith("video/") or file_name.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi"))
-    media_type = "video" if is_video else "audio"
-    title = getattr(media, "title", None) or file_name or f"Media {message.id}"
-    performer = getattr(media, "performer", "Film / Video" if is_video else "Unknown Artist")
-    duration = getattr(media, "duration", 0)
-    stream_mime = "video/mp4" if file_name.lower().endswith(".mkv") else (mime or "application/octet-stream")
-
+    item_id = f"{msg.chat.id}_{msg.id}"
     return {
-        "id": f"{message.chat.id}_{message.id}",
-        "chat_id": message.chat.id,
-        "msg_id": message.id,
-        "type": media_type,
+        "id": item_id,
+        "chat_id": msg.chat.id,
+        "msg_id": msg.id,
         "title": title,
-        "artist": performer,
-        "duration": duration,
-        "size": media.file_size,
-        "mime": stream_mime
+        "artist": artist,
+        "file_name": file_name,
+        "type": media_type,
+        "size": size,
+        "mime_type": mime_type,
     }
 
-@bot.on_message(filters.channel & (filters.audio | filters.document | filters.video))
-async def index_media(client, message):
-    if ALLOWED_CHANNEL_ID != 0 and message.chat.id != ALLOWED_CHANNEL_ID:
-        return
 
-    info = extract_media_info(message)
-    if not info:
-        return
+@tg.on_message(filters.video | filters.audio | filters.document)
+async def on_new_media(_, msg: Message):
+    item = parse_media_message(msg)
+    if item:
+        library_store[item["id"]] = item
+        save_db()
 
-    library = load_db()
-    if not any(item["id"] == info["id"] for item in library):
-        library.insert(0, info)
-        save_db(library)
 
 @app.on_event("startup")
 async def startup_event():
-    await bot.start()
+    load_db()
+    await tg.start()
+
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    await bot.stop()
+    await tg.stop()
+
 
 @app.get("/")
-async def home():
-    return {"status": "Personal Player Streaming Server is Live"}
+async def root():
+    return {"status": "online", "indexed_items": len(library_store)}
 
-# Server restart hole purono channel message auto-sync korar endpoint
-@app.get("/sync/{chat_id}/{max_msg_id}")
-async def sync_channel(chat_id: int, max_msg_id: int):
-    library = load_db()
-    existing_ids = {item["id"] for item in library}
-    added = 0
-
-    for start_id in range(max_msg_id, 0, -100):
-        batch_ids = list(range(start_id, max(start_id - 100, 0), -1))
-        messages = await bot.get_messages(chat_id, batch_ids)
-        for msg in messages:
-            if msg and not msg.empty:
-                info = extract_media_info(msg)
-                if info and info["id"] not in existing_ids:
-                    library.append(info)
-                    existing_ids.add(info["id"])
-                    added += 1
-
-    save_db(library)
-    return {"synced_new_items": added, "total_items": len(library)}
 
 @app.get("/library")
-async def get_library(media_type: str = None):
-    data = load_db()
-    if media_type in ("audio", "video"):
-        return [item for item in data if item.get("type") == media_type]
-    return data
+async def get_library():
+    items = list(library_store.values())
+    items.sort(key=lambda x: x["msg_id"], reverse=True)
+    return JSONResponse(items)
+
+
+@app.get("/sync/{chat_id}/{limit}")
+async def sync_channel(chat_id: int, limit: int = 500):
+    added = 0
+    try:
+        # Works when using SESSION_STRING; for Bot Token, auto-indexing via @tg.on_message handles incoming forwards
+        async for msg in tg.get_chat_history(chat_id, limit=limit):
+            item = parse_media_message(msg)
+            if item:
+                library_store[item["id"]] = item
+                added += 1
+        save_db()
+    except Exception as e:
+        return {"ok": True, "cached": len(library_store), "note": str(e)}
+
+    return {"ok": True, "synced": added, "total": len(library_store)}
+
 
 @app.get("/stream/{chat_id}/{msg_id}")
 async def stream_media(chat_id: int, msg_id: int, request: Request):
-    msg = await bot.get_messages(chat_id, msg_id)
-    media = msg.audio or msg.video or msg.document
-    if not media:
-        raise HTTPException(status_code=404, detail="Media not found")
+    msg = await tg.get_messages(chat_id, msg_id)
+    item = parse_media_message(msg)
+    if not item:
+        raise HTTPException(status_code=404, detail="Media message not found")
 
-    file_size = media.file_size
-    file_name = getattr(media, "file_name", "") or ""
-    mime_type = "video/mp4" if file_name.lower().endswith(".mkv") else (getattr(media, "mime_type", None) or "video/mp4")
+    file_size = item["size"]
+    mime_type = item["mime_type"] or mimetypes.guess_type(item["file_name"])[0] or "application/octet-stream"
+
     range_header = request.headers.get("range")
-
     start = 0
     end = file_size - 1
-    status_code = 200
 
     if range_header:
-        status_code = 206
-        byte_range = range_header.replace("bytes=", "").split("-")
-        start = int(byte_range[0]) if byte_range[0] else 0
-        end = int(byte_range[1]) if len(byte_range) > 1 and byte_range[1] else file_size - 1
+        range_val = range_header.strip().replace("bytes=", "")
+        parts = range_val.split("-")
+        if parts[0]:
+            start = int(parts[0])
+        if len(parts) > 1 and parts[1]:
+            end = int(parts[1])
+        end = min(end, file_size - 1)
+        if start > end or start >= file_size:
+            raise HTTPException(status_code=416, detail="Requested range not satisfiable")
 
-    chunk_size = 1024 * 1024
-    offset_chunks = start // chunk_size
-    skip_bytes = start % chunk_size
-    bytes_to_send = end - start + 1
+    content_length = (end - start) + 1
+    chunk_size = 1024 * 1024  # 1 MB per Telegram chunk
+    first_chunk = start // chunk_size
+    first_offset = start % chunk_size
+    last_chunk = end // chunk_size
 
-    async def file_sender():
-        sent = 0
-        first = True
-        async for chunk in bot.stream_media(msg, offset=offset_chunks):
-            if first:
-                chunk = chunk[skip_bytes:]
-                first = False
-            if sent + len(chunk) > bytes_to_send:
-                chunk = chunk[:bytes_to_send - sent]
+    async def byte_generator():
+        bytes_sent = 0
+        current_chunk_idx = first_chunk
+        async for chunk in tg.stream_media(msg, offset=first_chunk, limit=(last_chunk - first_chunk + 1)):
+            if current_chunk_idx == first_chunk and first_offset > 0:
+                chunk = chunk[first_offset:]
+            remaining = content_length - bytes_sent
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            if not chunk:
+                break
+            bytes_sent += len(chunk)
+            current_chunk_idx += 1
             yield chunk
-            sent += len(chunk)
-            if sent >= bytes_to_send:
+            if bytes_sent >= content_length:
                 break
 
     headers = {
-        "Content-Type": mime_type,
         "Accept-Ranges": "bytes",
-        "Content-Length": str(bytes_to_send),
+        "Content-Length": str(content_length),
+        "Content-Type": mime_type,
+        "Content-Disposition": f'inline; filename="{item["file_name"] or item["title"]}"',
     }
+
     if range_header:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+        return StreamingResponse(byte_generator(), status_code=206, headers=headers, media_type=mime_type)
 
-    return StreamingResponse(file_sender(), status_code=status_code, headers=headers)
+    return StreamingResponse(byte_generator(), status_code=200, headers=headers, media_type=mime_type)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("PORT", 10000))
+    uvicorn.run("main:app", host="0.0.0.0", port=port)
