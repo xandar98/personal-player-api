@@ -5,13 +5,13 @@ import mimetypes
 from pathlib import Path
 from typing import Dict, Any
 
+import imageio_ffmpeg
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-# Environment Variables (Render Dashboard -> Environment)
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -40,6 +40,13 @@ else:
     tg = Client("personal_player_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
 library_store: Dict[str, Dict[str, Any]] = {}
+
+
+def get_ffmpeg_path() -> str | None:
+    try:
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
 
 
 def load_db():
@@ -167,7 +174,11 @@ async def shutdown_event():
 
 @app.get("/")
 async def root():
-    return {"status": "online", "indexed_items": len(library_store)}
+    return {
+        "status": "online",
+        "indexed_items": len(library_store),
+        "ffmpeg_installed": bool(get_ffmpeg_path()),
+    }
 
 
 @app.get("/library")
@@ -185,20 +196,36 @@ async def sync_channel(chat_id: int, limit: int = 1000):
     return {"ok": True, "synced": added, "total": len(library_store)}
 
 
-async def stream_remuxed_mkv(msg: Message, seek_sec: float = 0.0):
-    """Live-remuxes .mkv/.avi documents into fragmented MP4 for instant iPhone playback without downloading."""
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+async def stream_remuxed_mkv(msg: Message, seek_sec: float = 0.0, transcode_h264: bool = False):
+    """Live-remuxes or transcodes .mkv anime/movie files into fragmented MP4 for iOS Safari."""
+    ffmpeg_bin = get_ffmpeg_path()
+    if not ffmpeg_bin:
+        raise HTTPException(status_code=500, detail="ffmpeg not installed on Render server")
+
+    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
     if seek_sec > 0:
         cmd += ["-ss", str(seek_sec)]
+    cmd += ["-i", "pipe:0"]
+
+    if transcode_h264:
+        cmd += [
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "24",
+            "-pix_fmt", "yuv420p",
+        ]
+    else:
+        cmd += ["-c:v", "copy"]
+
     cmd += [
-        "-i", "pipe:0",
-        "-c:v", "copy",
         "-c:a", "aac",
-        "-b:a", "192k",
+        "-b:a", "160k",
+        "-ac", "2",
         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
         "-f", "mp4",
         "pipe:1",
     ]
+
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.PIPE,
@@ -217,7 +244,10 @@ async def stream_remuxed_mkv(msg: Message, seek_sec: float = 0.0):
             pass
         finally:
             if not proc.stdin.is_closing():
-                proc.stdin.close()
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
 
     feeder_task = asyncio.create_task(feed_telegram_chunks())
     try:
@@ -233,7 +263,7 @@ async def stream_remuxed_mkv(msg: Message, seek_sec: float = 0.0):
 
 
 @app.get("/stream/{chat_id}/{msg_id}")
-async def stream_media(chat_id: int, msg_id: int, request: Request, ss: float = 0.0):
+async def stream_media(chat_id: int, msg_id: int, request: Request, ss: float = 0.0, tc: int = 0):
     msg = await tg.get_messages(chat_id, msg_id)
     item = parse_media_message(msg)
     if not item:
@@ -241,16 +271,17 @@ async def stream_media(chat_id: int, msg_id: int, request: Request, ss: float = 
 
     lower_name = (item["file_name"] or "").lower()
 
-    # Live stream .mkv / .avi files directly to iOS Safari without downloading
     if lower_name.endswith(REMUX_EXTS):
+        if not get_ffmpeg_path():
+            raise HTTPException(status_code=500, detail="ffmpeg missing on server")
+        is_anime_or_tc = bool(tc) or ("sub" in lower_name or "10bit" in lower_name or "hevc" in lower_name or "x265" in lower_name)
         return StreamingResponse(
-            stream_remuxed_mkv(msg, seek_sec=ss),
+            stream_remuxed_mkv(msg, seek_sec=ss, transcode_h264=is_anime_or_tc),
             status_code=200,
             media_type="video/mp4",
             headers={"Content-Disposition": 'inline; filename="stream.mp4"'},
         )
 
-    # Standard HTTP 206 Byte-Range Stream for .mp4 & Audio
     file_size = item["size"]
     mime_type = item["mime_type"] or mimetypes.guess_type(item["file_name"])[0] or "video/mp4"
 
