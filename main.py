@@ -204,8 +204,8 @@ async def sync_channel(chat_id: int, limit: int = 1000):
     return {"ok": True, "synced": added, "total": len(library_store)}
 
 
-async def ensure_remuxed_mp4(msg: Message, key: str) -> Path:
-    """Downloads .mkv to /tmp and remuxes to faststart MP4 so iOS Safari Range-requests work reliably."""
+async def ensure_ios_mp4(msg: Message, key: str) -> Path:
+    """Converts 10-bit anime MKVs into iOS Safari-compatible 8-bit H.264 MP4 with HTTP 206 Range support."""
     out_mp4 = CACHE_DIR / f"{key}.mp4"
     if out_mp4.exists() and out_mp4.stat().st_size > 10000:
         return out_mp4
@@ -215,7 +215,6 @@ async def ensure_remuxed_mp4(msg: Message, key: str) -> Path:
         if out_mp4.exists() and out_mp4.stat().st_size > 10000:
             return out_mp4
 
-        # Keep /tmp disk clean (max 2 cached videos at a time on Render Free tier)
         existing = sorted(CACHE_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
         while len(existing) >= 2:
             try:
@@ -232,22 +231,38 @@ async def ensure_remuxed_mp4(msg: Message, key: str) -> Path:
 
         await tg.download_media(msg, file_name=str(raw_mkv))
 
-        # Fast stream-copy video + AAC audio (uses almost zero CPU/RAM, finishes in ~2 seconds)
-        cmd = [
+        # Step A: Try fast stream-copy remux first (takes ~2s)
+        cmd_copy = [
             ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(raw_mkv),
             "-map", "0:v:0", "-map", "0:a:0?",
             "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
             "-movflags", "+faststart",
             str(tmp_mp4),
         ]
-        proc = await asyncio.create_subprocess_exec(*cmd)
+        proc = await asyncio.create_subprocess_exec(*cmd_copy)
         await proc.wait()
+
+        # Step B: If copy failed or anime is 10-bit (not supported on iOS), transcode lightweight 8-bit H.264
+        if not tmp_mp4.exists() or tmp_mp4.stat().st_size < 10000:
+            cmd_tc = [
+                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(raw_mkv),
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", "scale=-2:480",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                "-pix_fmt", "yuv420p", "-profile:v", "main",
+                "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+                "-movflags", "+faststart",
+                str(tmp_mp4),
+            ]
+            proc2 = await asyncio.create_subprocess_exec(*cmd_tc)
+            await proc2.wait()
 
         raw_mkv.unlink(missing_ok=True)
         if not tmp_mp4.exists() or tmp_mp4.stat().st_size < 10000:
-            raise HTTPException(status_code=500, detail="MKV remux failed")
+            raise HTTPException(status_code=500, detail="MKV conversion failed")
 
         tmp_mp4.rename(out_mp4)
         return out_mp4
@@ -264,16 +279,14 @@ async def stream_media(chat_id: int, msg_id: int, request: Request):
 
     lower_name = (item["file_name"] or "").lower()
 
-    # Remux .mkv/.avi to real MP4 with full iOS Safari HTTP 206 Range support
     if lower_name.endswith(REMUX_EXTS):
-        mp4_path = await ensure_remuxed_mp4(msg, f"{abs(chat_id)}_{msg_id}")
+        mp4_path = await ensure_ios_mp4(msg, f"{abs(chat_id)}_{msg_id}")
         return FileResponse(
             path=str(mp4_path),
             media_type="video/mp4",
             filename=Path(item["file_name"] or "video.mp4").with_suffix(".mp4").name,
         )
 
-    # Standard HTTP 206 Byte-Range Stream for .mp4 & Audio
     file_size = item["size"]
     mime_type = item["mime_type"] or mimetypes.guess_type(item["file_name"])[0] or "video/mp4"
 
