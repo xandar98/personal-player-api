@@ -7,7 +7,7 @@ from typing import Dict, Any, Optional
 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
@@ -18,6 +18,9 @@ SESSION_STRING = os.environ.get("SESSION_STRING", "")
 DEFAULT_CHANNEL = int(os.environ.get("CHANNEL_ID", "-1005808978856"))
 
 DB_FILE = Path("media_library.json")
+CACHE_DIR = Path("/tmp/remux_cache")
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".ts", ".3gp")
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".opus", ".wma")
 REMUX_EXTS = (".mkv", ".avi", ".flv", ".ts")
@@ -35,6 +38,7 @@ app.add_middleware(
 
 tg: Optional[Client] = None
 library_store: Dict[str, Dict[str, Any]] = {}
+remux_locks: Dict[str, asyncio.Lock] = {}
 
 
 def get_ffmpeg_path() -> Optional[str]:
@@ -200,73 +204,57 @@ async def sync_channel(chat_id: int, limit: int = 1000):
     return {"ok": True, "synced": added, "total": len(library_store)}
 
 
-async def stream_remuxed_mkv(msg: Message, seek_sec: float = 0.0, transcode_h264: bool = False):
-    ffmpeg_bin = get_ffmpeg_path()
-    if not ffmpeg_bin:
-        raise HTTPException(status_code=500, detail="ffmpeg not installed on Render server")
+async def ensure_remuxed_mp4(msg: Message, key: str) -> Path:
+    """Downloads .mkv to /tmp and remuxes to faststart MP4 so iOS Safari Range-requests work reliably."""
+    out_mp4 = CACHE_DIR / f"{key}.mp4"
+    if out_mp4.exists() and out_mp4.stat().st_size > 10000:
+        return out_mp4
 
-    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
-    if seek_sec > 0:
-        cmd += ["-ss", str(seek_sec)]
-    cmd += ["-i", "pipe:0"]
+    lock = remux_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        if out_mp4.exists() and out_mp4.stat().st_size > 10000:
+            return out_mp4
 
-    if transcode_h264:
-        cmd += [
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-crf", "24",
-            "-pix_fmt", "yuv420p",
-        ]
-    else:
-        cmd += ["-c:v", "copy"]
-
-    cmd += [
-        "-c:a", "aac",
-        "-b:a", "160k",
-        "-ac", "2",
-        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-        "-f", "mp4",
-        "pipe:1",
-    ]
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-
-    async def feed_telegram_chunks():
-        try:
-            async for chunk in tg.stream_media(msg):
-                if proc.stdin.is_closing():
-                    break
-                proc.stdin.write(chunk)
-                await proc.stdin.drain()
-        except Exception:
-            pass
-        finally:
-            if not proc.stdin.is_closing():
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-
-    feeder_task = asyncio.create_task(feed_telegram_chunks())
-    try:
-        while True:
-            out = await proc.stdout.read(65536)
-            if not out:
+        # Keep /tmp disk clean (max 2 cached videos at a time on Render Free tier)
+        existing = sorted(CACHE_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+        while len(existing) >= 2:
+            try:
+                existing.pop(0).unlink(missing_ok=True)
+            except Exception:
                 break
-            yield out
-    finally:
-        feeder_task.cancel()
-        if proc.returncode is None:
-            proc.kill()
+
+        ffmpeg_bin = get_ffmpeg_path()
+        if not ffmpeg_bin:
+            raise HTTPException(status_code=500, detail="ffmpeg missing on server")
+
+        raw_mkv = CACHE_DIR / f"{key}.mkv"
+        tmp_mp4 = CACHE_DIR / f"{key}_tmp.mp4"
+
+        await tg.download_media(msg, file_name=str(raw_mkv))
+
+        # Fast stream-copy video + AAC audio (uses almost zero CPU/RAM, finishes in ~2 seconds)
+        cmd = [
+            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(raw_mkv),
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+            "-movflags", "+faststart",
+            str(tmp_mp4),
+        ]
+        proc = await asyncio.create_subprocess_exec(*cmd)
+        await proc.wait()
+
+        raw_mkv.unlink(missing_ok=True)
+        if not tmp_mp4.exists() or tmp_mp4.stat().st_size < 10000:
+            raise HTTPException(status_code=500, detail="MKV remux failed")
+
+        tmp_mp4.rename(out_mp4)
+        return out_mp4
 
 
 @app.get("/stream/{chat_id}/{msg_id}")
-async def stream_media(chat_id: int, msg_id: int, request: Request, ss: float = 0.0, tc: int = 0):
+async def stream_media(chat_id: int, msg_id: int, request: Request):
     if not tg:
         raise HTTPException(status_code=503, detail="Telegram client starting up")
     msg = await tg.get_messages(chat_id, msg_id)
@@ -276,17 +264,16 @@ async def stream_media(chat_id: int, msg_id: int, request: Request, ss: float = 
 
     lower_name = (item["file_name"] or "").lower()
 
+    # Remux .mkv/.avi to real MP4 with full iOS Safari HTTP 206 Range support
     if lower_name.endswith(REMUX_EXTS):
-        if not get_ffmpeg_path():
-            raise HTTPException(status_code=500, detail="ffmpeg missing on server")
-        is_anime_or_tc = bool(tc) or ("sub" in lower_name or "10bit" in lower_name or "hevc" in lower_name or "x265" in lower_name)
-        return StreamingResponse(
-            stream_remuxed_mkv(msg, seek_sec=ss, transcode_h264=is_anime_or_tc),
-            status_code=200,
+        mp4_path = await ensure_remuxed_mp4(msg, f"{abs(chat_id)}_{msg_id}")
+        return FileResponse(
+            path=str(mp4_path),
             media_type="video/mp4",
-            headers={"Content-Disposition": 'inline; filename="stream.mp4"'},
+            filename=Path(item["file_name"] or "video.mp4").with_suffix(".mp4").name,
         )
 
+    # Standard HTTP 206 Byte-Range Stream for .mp4 & Audio
     file_size = item["size"]
     mime_type = item["mime_type"] or mimetypes.guess_type(item["file_name"])[0] or "video/mp4"
 
