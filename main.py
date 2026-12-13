@@ -3,9 +3,8 @@ import json
 import asyncio
 import mimetypes
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
-import imageio_ffmpeg
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
@@ -34,16 +33,13 @@ app.add_middleware(
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
 
-if SESSION_STRING:
-    tg = Client("personal_player_session", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING)
-else:
-    tg = Client("personal_player_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
-
+tg: Optional[Client] = None
 library_store: Dict[str, Dict[str, Any]] = {}
 
 
-def get_ffmpeg_path() -> str | None:
+def get_ffmpeg_path() -> Optional[str]:
     try:
+        import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         return None
@@ -65,7 +61,7 @@ def save_db():
         pass
 
 
-def parse_media_message(msg: Message) -> Dict[str, Any] | None:
+def parse_media_message(msg: Message) -> Optional[Dict[str, Any]]:
     if not msg or getattr(msg, "empty", False) or not msg.chat:
         return None
 
@@ -126,6 +122,8 @@ def parse_media_message(msg: Message) -> Dict[str, Any] | None:
 
 
 async def scan_channel_with_bot(chat_id: int, max_msg_id: int = 1000) -> int:
+    if not tg:
+        return 0
     added = 0
     for start_id in range(1, max_msg_id + 1, 200):
         batch_ids = list(range(start_id, min(start_id + 200, max_msg_id + 1)))
@@ -151,17 +149,22 @@ async def scan_channel_with_bot(chat_id: int, max_msg_id: int = 1000) -> int:
     return added
 
 
-@tg.on_message(filters.video | filters.audio | filters.document)
-async def on_new_media(_, msg: Message):
-    item = parse_media_message(msg)
-    if item:
-        library_store[item["id"]] = item
-        save_db()
-
-
 @app.on_event("startup")
 async def startup_event():
+    global tg
     load_db()
+    if SESSION_STRING:
+        tg = Client("personal_player_session", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING, in_memory=True)
+    else:
+        tg = Client("personal_player_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
+
+    @tg.on_message(filters.video | filters.audio | filters.document)
+    async def on_new_media(_, msg: Message):
+        item = parse_media_message(msg)
+        if item:
+            library_store[item["id"]] = item
+            save_db()
+
     await tg.start()
     if DEFAULT_CHANNEL:
         asyncio.create_task(scan_channel_with_bot(DEFAULT_CHANNEL, 1000))
@@ -169,7 +172,8 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    await tg.stop()
+    if tg:
+        await tg.stop()
 
 
 @app.get("/")
@@ -197,7 +201,6 @@ async def sync_channel(chat_id: int, limit: int = 1000):
 
 
 async def stream_remuxed_mkv(msg: Message, seek_sec: float = 0.0, transcode_h264: bool = False):
-    """Live-remuxes or transcodes .mkv anime/movie files into fragmented MP4 for iOS Safari."""
     ffmpeg_bin = get_ffmpeg_path()
     if not ffmpeg_bin:
         raise HTTPException(status_code=500, detail="ffmpeg not installed on Render server")
@@ -264,6 +267,8 @@ async def stream_remuxed_mkv(msg: Message, seek_sec: float = 0.0, transcode_h264
 
 @app.get("/stream/{chat_id}/{msg_id}")
 async def stream_media(chat_id: int, msg_id: int, request: Request, ss: float = 0.0, tc: int = 0):
+    if not tg:
+        raise HTTPException(status_code=503, detail="Telegram client starting up")
     msg = await tg.get_messages(chat_id, msg_id)
     item = parse_media_message(msg)
     if not item:
