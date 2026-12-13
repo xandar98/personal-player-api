@@ -11,7 +11,6 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-# Environment Variables (Render Dashboard -> Environment)
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -21,6 +20,7 @@ DEFAULT_CHANNEL = int(os.environ.get("CHANNEL_ID", "-1005808978856"))
 DB_FILE = Path("media_library.json")
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".ts", ".3gp")
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".opus", ".wma")
+REMUX_EXTS = (".mkv", ".avi", ".flv", ".ts")
 
 app = FastAPI(title="Personal Player Stream API")
 
@@ -70,15 +70,15 @@ def parse_media_message(msg: Message) -> Dict[str, Any] | None:
 
     if msg.video:
         media_type = "video"
-        file_name = msg.video.file_name or ""
-        title = (msg.caption or file_name or f"Video_{msg.id}").splitlines()[0].strip()
+        file_name = msg.video.file_name or f"video_{msg.id}.mp4"
+        title = (msg.caption or file_name).splitlines()[0].strip()
         size = msg.video.file_size or 0
         mime_type = msg.video.mime_type or "video/mp4"
 
     elif msg.audio:
         media_type = "audio"
-        file_name = msg.audio.file_name or ""
-        title = msg.audio.title or (msg.caption or file_name or f"Audio_{msg.id}").splitlines()[0].strip()
+        file_name = msg.audio.file_name or f"audio_{msg.id}.mp3"
+        title = msg.audio.title or (msg.caption or file_name).splitlines()[0].strip()
         artist = msg.audio.performer or ""
         size = msg.audio.file_size or 0
         mime_type = msg.audio.mime_type or "audio/mpeg"
@@ -118,7 +118,6 @@ def parse_media_message(msg: Message) -> Dict[str, Any] | None:
 
 
 async def scan_channel_with_bot(chat_id: int, max_msg_id: int = 1000) -> int:
-    """Scans message IDs 1..max_msg_id in batches of 200 — works with BOT_TOKEN!"""
     added = 0
     for start_id in range(1, max_msg_id + 1, 200):
         batch_ids = list(range(start_id, min(start_id + 200, max_msg_id + 1)))
@@ -136,7 +135,6 @@ async def scan_channel_with_bot(chat_id: int, max_msg_id: int = 1000) -> int:
                 if item:
                     library_store[item["id"]] = item
                     added += 1
-            # Stop scanning further if a whole 200-block had no messages at all
             if empty_streak >= 195 and start_id > 200:
                 break
         except Exception:
@@ -145,7 +143,6 @@ async def scan_channel_with_bot(chat_id: int, max_msg_id: int = 1000) -> int:
     return added
 
 
-# Listen to BOTH channel posts AND private chat messages forwarded to the bot
 @tg.on_message(filters.video | filters.audio | filters.document)
 async def on_new_media(_, msg: Message):
     item = parse_media_message(msg)
@@ -187,15 +184,74 @@ async def sync_channel(chat_id: int, limit: int = 1000):
     return {"ok": True, "synced": added, "total": len(library_store)}
 
 
+async def stream_remuxed_mkv(msg: Message, seek_sec: float = 0.0):
+    """Live-remuxes .mkv/.avi documents into fragmented MP4 for instant iPhone playback without downloading."""
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    if seek_sec > 0:
+        cmd += ["-ss", str(seek_sec)]
+    cmd += [
+        "-i", "pipe:0",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-f", "mp4",
+        "pipe:1",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    async def feed_telegram_chunks():
+        try:
+            async for chunk in tg.stream_media(msg):
+                if proc.stdin.is_closing():
+                    break
+                proc.stdin.write(chunk)
+                await proc.stdin.drain()
+        except Exception:
+            pass
+        finally:
+            if not proc.stdin.is_closing():
+                proc.stdin.close()
+
+    feeder_task = asyncio.create_task(feed_telegram_chunks())
+    try:
+        while True:
+            out = await proc.stdout.read(65536)
+            if not out:
+                break
+            yield out
+    finally:
+        feeder_task.cancel()
+        if proc.returncode is None:
+            proc.kill()
+
+
 @app.get("/stream/{chat_id}/{msg_id}")
-async def stream_media(chat_id: int, msg_id: int, request: Request):
+async def stream_media(chat_id: int, msg_id: int, request: Request, ss: float = 0.0):
     msg = await tg.get_messages(chat_id, msg_id)
     item = parse_media_message(msg)
     if not item:
         raise HTTPException(status_code=404, detail="Media message not found")
 
+    lower_name = (item["file_name"] or "").lower()
+
+    # Live stream .mkv / .avi files directly to iOS Safari without downloading
+    if lower_name.endswith(REMUX_EXTS):
+        return StreamingResponse(
+            stream_remuxed_mkv(msg, seek_sec=ss),
+            status_code=200,
+            media_type="video/mp4",
+            headers={"Content-Disposition": 'inline; filename="stream.mp4"'},
+        )
+
+    # Standard HTTP 206 Byte-Range Stream for .mp4 & Audio
     file_size = item["size"]
-    mime_type = item["mime_type"] or mimetypes.guess_type(item["file_name"])[0] or "application/octet-stream"
+    mime_type = item["mime_type"] or mimetypes.guess_type(item["file_name"])[0] or "video/mp4"
 
     range_header = request.headers.get("range")
     start = 0
