@@ -33,7 +33,6 @@ app.add_middleware(
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
 
-# Initialize Pyrogram Client (Supports both Bot Token or User Session String)
 if SESSION_STRING:
     tg = Client("personal_player_session", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING)
 else:
@@ -59,7 +58,7 @@ def save_db():
 
 
 def parse_media_message(msg: Message) -> Dict[str, Any] | None:
-    if not msg or not msg.chat:
+    if not msg or getattr(msg, "empty", False) or not msg.chat:
         return None
 
     media_type = None
@@ -118,6 +117,35 @@ def parse_media_message(msg: Message) -> Dict[str, Any] | None:
     }
 
 
+async def scan_channel_with_bot(chat_id: int, max_msg_id: int = 1000) -> int:
+    """Scans message IDs 1..max_msg_id in batches of 200 — works with BOT_TOKEN!"""
+    added = 0
+    for start_id in range(1, max_msg_id + 1, 200):
+        batch_ids = list(range(start_id, min(start_id + 200, max_msg_id + 1)))
+        try:
+            msgs = await tg.get_messages(chat_id, batch_ids)
+            if not isinstance(msgs, list):
+                msgs = [msgs]
+            empty_streak = 0
+            for m in msgs:
+                if not m or getattr(m, "empty", False):
+                    empty_streak += 1
+                    continue
+                empty_streak = 0
+                item = parse_media_message(m)
+                if item:
+                    library_store[item["id"]] = item
+                    added += 1
+            # Stop scanning further if a whole 200-block had no messages at all
+            if empty_streak >= 195 and start_id > 200:
+                break
+        except Exception:
+            break
+    save_db()
+    return added
+
+
+# Listen to BOTH channel posts AND private chat messages forwarded to the bot
 @tg.on_message(filters.video | filters.audio | filters.document)
 async def on_new_media(_, msg: Message):
     item = parse_media_message(msg)
@@ -130,6 +158,8 @@ async def on_new_media(_, msg: Message):
 async def startup_event():
     load_db()
     await tg.start()
+    if DEFAULT_CHANNEL:
+        asyncio.create_task(scan_channel_with_bot(DEFAULT_CHANNEL, 1000))
 
 
 @app.on_event("shutdown")
@@ -144,25 +174,16 @@ async def root():
 
 @app.get("/library")
 async def get_library():
+    if not library_store and DEFAULT_CHANNEL:
+        await scan_channel_with_bot(DEFAULT_CHANNEL, 1000)
     items = list(library_store.values())
     items.sort(key=lambda x: x["msg_id"], reverse=True)
     return JSONResponse(items)
 
 
 @app.get("/sync/{chat_id}/{limit}")
-async def sync_channel(chat_id: int, limit: int = 500):
-    added = 0
-    try:
-        # Works when using SESSION_STRING; for Bot Token, auto-indexing via @tg.on_message handles incoming forwards
-        async for msg in tg.get_chat_history(chat_id, limit=limit):
-            item = parse_media_message(msg)
-            if item:
-                library_store[item["id"]] = item
-                added += 1
-        save_db()
-    except Exception as e:
-        return {"ok": True, "cached": len(library_store), "note": str(e)}
-
+async def sync_channel(chat_id: int, limit: int = 1000):
+    added = await scan_channel_with_bot(chat_id, max(limit, 1000))
     return {"ok": True, "synced": added, "total": len(library_store)}
 
 
@@ -192,7 +213,7 @@ async def stream_media(chat_id: int, msg_id: int, request: Request):
             raise HTTPException(status_code=416, detail="Requested range not satisfiable")
 
     content_length = (end - start) + 1
-    chunk_size = 1024 * 1024  # 1 MB per Telegram chunk
+    chunk_size = 1024 * 1024
     first_chunk = start // chunk_size
     first_offset = start % chunk_size
     last_chunk = end // chunk_size
