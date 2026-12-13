@@ -1,4 +1,5 @@
 fastapi
 uvicorn
-kurigram
+pyrogram
 tgcrypto
+imageio-ffmpeg
