@@ -7,20 +7,16 @@ from typing import Dict, Any, Optional
 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-SESSION_STRING = os.environ.get("SESSION_STRING", "")
 DEFAULT_CHANNEL = int(os.environ.get("CHANNEL_ID", "-1005808978856"))
 
 DB_FILE = Path("media_library.json")
-CACHE_DIR = Path("/tmp/remux_cache")
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".ts", ".3gp")
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".opus", ".wma")
 REMUX_EXTS = (".mkv", ".avi", ".flv", ".ts")
@@ -38,7 +34,6 @@ app.add_middleware(
 
 tg: Optional[Client] = None
 library_store: Dict[str, Dict[str, Any]] = {}
-remux_locks: Dict[str, asyncio.Lock] = {}
 
 
 def get_ffmpeg_path() -> Optional[str]:
@@ -81,7 +76,7 @@ def parse_media_message(msg: Message) -> Optional[Dict[str, Any]]:
         file_name = msg.video.file_name or f"video_{msg.id}.mp4"
         title = (msg.caption or file_name).splitlines()[0].strip()
         size = msg.video.file_size or 0
-        mime_type = msg.video.mime_type or "video/mp4"
+        mime_type = "video/mp4"
 
     elif msg.audio:
         media_type = "audio"
@@ -96,17 +91,33 @@ def parse_media_message(msg: Message) -> Optional[Dict[str, Any]]:
         file_name = doc.file_name or ""
         lower_name = file_name.lower()
         doc_mime = (doc.mime_type or "").lower()
+        cap_low = (msg.caption or "").lower()
 
-        if lower_name.endswith(VIDEO_EXTS) or doc_mime.startswith("video/"):
+        is_vid = (
+            lower_name.endswith(VIDEO_EXTS)
+            or doc_mime.startswith("video/")
+            or any(ext in cap_low for ext in VIDEO_EXTS)
+        )
+        is_aud = (
+            lower_name.endswith(AUDIO_EXTS)
+            or doc_mime.startswith("audio/")
+            or any(ext in cap_low for ext in AUDIO_EXTS)
+        )
+
+        if is_vid:
             media_type = "video"
-            title = (msg.caption or file_name or f"Video_{msg.id}").splitlines()[0].strip()
+            if not file_name:
+                file_name = f"doc_video_{msg.id}.mp4"
+            title = (msg.caption or file_name).splitlines()[0].strip()
             size = doc.file_size or 0
-            mime_type = "video/x-matroska" if lower_name.endswith(".mkv") else (doc.mime_type or "video/mp4")
-        elif lower_name.endswith(AUDIO_EXTS) or doc_mime.startswith("audio/"):
+            mime_type = "video/x-matroska" if lower_name.endswith(".mkv") else "video/mp4"
+        elif is_aud:
             media_type = "audio"
-            title = (msg.caption or file_name or f"Audio_{msg.id}").splitlines()[0].strip()
+            if not file_name:
+                file_name = f"doc_audio_{msg.id}.mp3"
+            title = (msg.caption or file_name).splitlines()[0].strip()
             size = doc.file_size or 0
-            mime_type = doc.mime_type or "audio/mpeg"
+            mime_type = doc.mime_type if doc_mime.startswith("audio/") else "audio/mpeg"
 
     if not media_type:
         return None
@@ -157,10 +168,7 @@ async def scan_channel_with_bot(chat_id: int, max_msg_id: int = 1000) -> int:
 async def startup_event():
     global tg
     load_db()
-    if SESSION_STRING:
-        tg = Client("personal_player_session", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING, in_memory=True)
-    else:
-        tg = Client("personal_player_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
+    tg = Client("personal_player_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
 
     @tg.on_message(filters.video | filters.audio | filters.document)
     async def on_new_media(_, msg: Message):
@@ -204,72 +212,61 @@ async def sync_channel(chat_id: int, limit: int = 1000):
     return {"ok": True, "synced": added, "total": len(library_store)}
 
 
-async def ensure_ios_mp4(msg: Message, key: str) -> Path:
-    """Converts 10-bit anime MKVs into iOS Safari-compatible 8-bit H.264 MP4 with HTTP 206 Range support."""
-    out_mp4 = CACHE_DIR / f"{key}.mp4"
-    if out_mp4.exists() and out_mp4.stat().st_size > 10000:
-        return out_mp4
+async def stream_live_remux(msg: Message, transcode_h264: bool = False):
+    ffmpeg_bin = get_ffmpeg_path()
+    if not ffmpeg_bin:
+        raise HTTPException(status_code=500, detail="ffmpeg missing on server")
 
-    lock = remux_locks.setdefault(key, asyncio.Lock())
-    async with lock:
-        if out_mp4.exists() and out_mp4.stat().st_size > 10000:
-            return out_mp4
+    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-i", "pipe:0"]
+    if transcode_h264:
+        cmd += ["-vf", "scale=-2:720", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p"]
+    else:
+        cmd += ["-c:v", "copy"]
 
-        existing = sorted(CACHE_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
-        while len(existing) >= 2:
-            try:
-                existing.pop(0).unlink(missing_ok=True)
-            except Exception:
+    cmd += [
+        "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-f", "mp4", "pipe:1",
+    ]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    async def feeder():
+        try:
+            async for chunk in tg.stream_media(msg):
+                if proc.stdin.is_closing():
+                    break
+                proc.stdin.write(chunk)
+                await proc.stdin.drain()
+        except Exception:
+            pass
+        finally:
+            if not proc.stdin.is_closing():
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+    task = asyncio.create_task(feeder())
+    try:
+        while True:
+            out = await proc.stdout.read(65536)
+            if not out:
                 break
-
-        ffmpeg_bin = get_ffmpeg_path()
-        if not ffmpeg_bin:
-            raise HTTPException(status_code=500, detail="ffmpeg missing on server")
-
-        raw_mkv = CACHE_DIR / f"{key}.mkv"
-        tmp_mp4 = CACHE_DIR / f"{key}_tmp.mp4"
-
-        await tg.download_media(msg, file_name=str(raw_mkv))
-
-        # Step A: Try fast stream-copy remux first (takes ~2s)
-        cmd_copy = [
-            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(raw_mkv),
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
-            "-movflags", "+faststart",
-            str(tmp_mp4),
-        ]
-        proc = await asyncio.create_subprocess_exec(*cmd_copy)
-        await proc.wait()
-
-        # Step B: If copy failed or anime is 10-bit (not supported on iOS), transcode lightweight 8-bit H.264
-        if not tmp_mp4.exists() or tmp_mp4.stat().st_size < 10000:
-            cmd_tc = [
-                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(raw_mkv),
-                "-map", "0:v:0", "-map", "0:a:0?",
-                "-vf", "scale=-2:480",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-                "-pix_fmt", "yuv420p", "-profile:v", "main",
-                "-c:a", "aac", "-b:a", "128k", "-ac", "2",
-                "-movflags", "+faststart",
-                str(tmp_mp4),
-            ]
-            proc2 = await asyncio.create_subprocess_exec(*cmd_tc)
-            await proc2.wait()
-
-        raw_mkv.unlink(missing_ok=True)
-        if not tmp_mp4.exists() or tmp_mp4.stat().st_size < 10000:
-            raise HTTPException(status_code=500, detail="MKV conversion failed")
-
-        tmp_mp4.rename(out_mp4)
-        return out_mp4
+            yield out
+    finally:
+        task.cancel()
+        if proc.returncode is None:
+            proc.kill()
 
 
 @app.get("/stream/{chat_id}/{msg_id}")
-async def stream_media(chat_id: int, msg_id: int, request: Request):
+async def stream_media(chat_id: int, msg_id: int, request: Request, tc: int = 0):
     if not tg:
         raise HTTPException(status_code=503, detail="Telegram client starting up")
     msg = await tg.get_messages(chat_id, msg_id)
@@ -280,15 +277,16 @@ async def stream_media(chat_id: int, msg_id: int, request: Request):
     lower_name = (item["file_name"] or "").lower()
 
     if lower_name.endswith(REMUX_EXTS):
-        mp4_path = await ensure_ios_mp4(msg, f"{abs(chat_id)}_{msg_id}")
-        return FileResponse(
-            path=str(mp4_path),
+        need_tc = bool(tc) or any(k in lower_name for k in ("10bit", "hevc", "x265", "hi10"))
+        return StreamingResponse(
+            stream_live_remux(msg, transcode_h264=need_tc),
+            status_code=200,
             media_type="video/mp4",
-            filename=Path(item["file_name"] or "video.mp4").with_suffix(".mp4").name,
+            headers={"Content-Disposition": 'inline; filename="stream.mp4"'},
         )
 
     file_size = item["size"]
-    mime_type = item["mime_type"] or mimetypes.guess_type(item["file_name"])[0] or "video/mp4"
+    mime_type = "video/mp4" if item["type"] == "video" else (item["mime_type"] or mimetypes.guess_type(item["file_name"])[0] or "audio/mpeg")
 
     range_header = request.headers.get("range")
     start = 0
